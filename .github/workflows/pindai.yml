@@ -97,11 +97,16 @@ jobs:
           f="$RUNNER_TEMP/laporan/semgrep.json"
           berkas=$(jq -e '.paths.scanned | length' "$f") || { echo "::error::Laporan Semgrep tidak terbaca."; exit 1; }
           if [ "$berkas" -eq 0 ]; then echo "::warning::Semgrep tidak menemukan berkas untuk dipindai di $FOLDER."; fi
+          # Yang memblokir hanya aturan keamanan dengan keyakinan MEDIUM atau HIGH. Aturan gaya kode
+          # (misalnya larangan sleep) dibuang, dan keyakinan LOW hanya ditampilkan untuk ditinjau.
           # Beberapa aturan bisa menandai baris yang sama, jadi dihitung per lokasi.
-          echo "temuan=$(jq '[.results[] | "\(.path):\(.start.line)"] | unique | length' "$f")" >> "$GITHUB_OUTPUT"
+          per_lokasi='group_by([.path, .start.line]) | map({lokasi: "\(.[0].path):\(.[0].start.line)", yakin: any(.extra.metadata.confidence != "LOW"), aturan: ([.[].check_id | split(".")[-1]] | unique | join(", "))})'
+          jq "[.results[] | select(.extra.metadata.category == \"security\")] | $per_lokasi" "$f" > "$RUNNER_TEMP/sast.json"
+          echo "temuan=$(jq '[.[] | select(.yakin)] | length' "$RUNNER_TEMP/sast.json")" >> "$GITHUB_OUTPUT"
           {
             echo "### SAST: $berkas berkas dipindai"
-            jq -r '.results | group_by([.path, .start.line])[] | "- `\(.[0].path):\(.[0].start.line)` " + ([.[].check_id | split(".")[-1]] | unique | join(", "))' "$f"
+            jq -r '.[] | select(.yakin) | "- `\(.lokasi)` \(.aturan)"' "$RUNNER_TEMP/sast.json"
+            jq -r '.[] | select(.yakin | not) | "- Perlu ditinjau, tidak memblokir: `\(.lokasi)` \(.aturan)"' "$RUNNER_TEMP/sast.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Simpan laporan
@@ -164,6 +169,7 @@ jobs:
       contents: read
     outputs:
       temuan: ${{ steps.pindai.outputs.temuan }}
+      daftar: ${{ steps.pindai.outputs.daftar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,7 +190,8 @@ jobs:
             --format json --output /laporan/dependensi.json "./$FOLDER"
           f="$RUNNER_TEMP/laporan/dependensi.json"
           berkas=$(jq -e '[.Results[]?] | length' "$f") || { echo "::error::Laporan Trivy tidak terbaca."; exit 1; }
-          if [ "$berkas" -eq 0 ]; then echo "::warning::Trivy tidak menemukan daftar dependency di $FOLDER."; fi
+          if [ "$berkas" -eq 0 ]; then echo "::warning::Trivy tidak menemukan daftar dependency di $FOLDER, jadi dependency belum diperiksa."; fi
+          echo "daftar=$berkas" >> "$GITHUB_OUTPUT"
           echo "temuan=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f")" >> "$GITHUB_OUTPUT"
           {
             echo "### Dependency: $berkas daftar dipindai"
@@ -283,6 +290,7 @@ jobs:
           N_SAST: ${{ needs.sast.outputs.temuan }}
           N_SECRET: ${{ needs.secret.outputs.temuan }}
           N_DEPENDENSI: ${{ needs.dependensi.outputs.temuan }}
+          DAFTAR: ${{ needs.dependensi.outputs.daftar }}
           N_DOCKERFILE: ${{ needs.container.outputs.dockerfile }}
           N_IMAGE: ${{ needs.container.outputs.image }}
         run: |
@@ -303,6 +311,8 @@ jobs:
             elif [ "$n" -gt 0 ]; then
               bercelah=1
               if [ "$MODE" = gerbang ]; then putusan="❌ Gagal"; else putusan="⚠️ Ada temuan"; fi
+            elif [ "$4" = tanpa-daftar ]; then
+              n="-"; putusan="⚠️ Tidak ada daftar dependency"
             else
               putusan="✅ Lulus"
             fi
@@ -314,7 +324,10 @@ jobs:
           if [ -z "$DOCKERFILE" ]; then lewat=boleh-lewat; fi
           nilai "SAST" "$H_SAST" "$N_SAST" wajib
           nilai "Secret" "$H_SECRET" "$N_SECRET" wajib
-          nilai "Dependency" "$H_DEPENDENSI" "$N_DEPENDENSI" wajib
+          # Nol temuan tanpa daftar dependency bukan berarti aman, jadi tidak ditulis "Lulus".
+          dep=wajib
+          if [ "$DAFTAR" = 0 ]; then dep=tanpa-daftar; fi
+          nilai "Dependency" "$H_DEPENDENSI" "$N_DEPENDENSI" "$dep"
           nilai "Dockerfile" "$H_CONTAINER" "$N_DOCKERFILE" "$lewat"
           nilai "Image" "$H_CONTAINER" "$N_IMAGE" "$lewat"
           if [ "$rusak" -eq 1 ]; then echo "::error::Ada pemindaian yang tidak selesai, jadi hasilnya tidak bisa dipercaya."; exit 1; fi
