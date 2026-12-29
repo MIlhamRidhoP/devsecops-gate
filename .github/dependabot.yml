@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  # Hanya contoh bersih. Contoh rentan sengaja dibiarkan usang.
+  - package-ecosystem: pip
+    directory: /contoh/bersih
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /contoh/bersih
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

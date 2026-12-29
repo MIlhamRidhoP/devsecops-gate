@@ -1,0 +1,102 @@
+name: Uji mandiri
+
+# Membuktikan bahwa pemindai masih bekerja: contoh rentan harus tertangkap di semua tahap,
+# dan contoh bersih harus lolos tanpa satu temuan pun.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 1 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: uji-mandiri-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rentan:
+    name: Contoh rentan
+    permissions:
+      contents: read
+    uses: $/.github/workflows/pindai.yml
+    with:
+      folder: contoh/rentan
+      dockerfile: contoh/rentan/Dockerfile
+      aturan-semgrep: python
+      mode: lapor
+
+  bersih:
+    name: Contoh bersih
+    permissions:
+      contents: read
+    uses: $/.github/workflows/pindai.yml
+    with:
+      folder: contoh/bersih
+      dockerfile: contoh/bersih/Dockerfile
+      aturan-semgrep: python
+      mode: gerbang
+
+  workflow:
+    name: Periksa workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Zizmor
+        run: pipx run --spec zizmor==1.33.1 zizmor --offline .github/workflows
+
+  jalan:
+    name: Aplikasi contoh jalan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        versi: [rentan, bersih]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bangun dan panggil /sehat
+        env:
+          VERSI: ${{ matrix.versi }}
+        run: |
+          docker build -q -t "contoh-$VERSI" "contoh/$VERSI"
+          docker run -d --name uji -p 127.0.0.1:5000:5000 "contoh-$VERSI"
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:5000/sehat
+          curl -fsS 'http://127.0.0.1:5000/cari?nama=meja'
+
+  uji-mandiri:
+    name: Uji mandiri
+    needs: [rentan, bersih, workflow, jalan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bandingkan dengan harapan
+        env:
+          HASIL: ${{ toJSON(needs) }}
+        run: |
+          gagal=0
+          for job in rentan bersih workflow jalan; do
+            h=$(jq -r --arg j "$job" '.[$j].result' <<< "$HASIL")
+            if [ "$h" != success ]; then echo "::error::$job berakhir $h."; gagal=1; fi
+          done
+          echo "| Tahap | Rentan (harus > 0) | Bersih (harus 0) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          for t in sast secret dependensi dockerfile image; do
+            r=$(jq -r --arg t "$t" '.rentan.outputs[$t] // ""' <<< "$HASIL")
+            b=$(jq -r --arg t "$t" '.bersih.outputs[$t] // ""' <<< "$HASIL")
+            echo "| $t | ${r:-?} | ${b:-?} |" >> "$GITHUB_STEP_SUMMARY"
+            if ! [[ "$r" =~ ^[1-9][0-9]*$ ]]; then echo "::error::$t tidak menangkap celah di contoh rentan (hasil: '${r}')."; gagal=1; fi
+            if [ "$b" != 0 ]; then echo "::error::$t punya temuan di contoh bersih (hasil: '${b}')."; gagal=1; fi
+          done
+          exit "$gagal"

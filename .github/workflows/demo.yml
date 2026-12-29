@@ -1,0 +1,32 @@
+name: Demo gerbang
+
+# Dijalankan manual untuk memperlihatkan tiga putusan: merah karena celah, hijau, dan merah
+# karena pemindaian tidak selesai.
+on:
+  workflow_dispatch:
+    inputs:
+      sasaran:
+        description: rentan = merah, bersih = hijau, rusak = merah karena foldernya tidak ada
+        type: choice
+        options: [rentan, bersih, rusak]
+        default: rentan
+      mode:
+        type: choice
+        description: Mode gerbang
+        options: [gerbang, lapor]
+        default: gerbang
+
+permissions: {}
+
+jobs:
+  demo:
+    name: Demo
+    permissions:
+      contents: read
+    uses: $/.github/workflows/pindai.yml
+    with:
+      folder: contoh/${{ inputs.sasaran }}
+      dockerfile: contoh/${{ inputs.sasaran }}/Dockerfile
+      aturan-semgrep: python
+      mode: ${{ inputs.mode }}
+      unggah-laporan: true

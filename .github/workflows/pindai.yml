@@ -1,0 +1,321 @@
+name: Pindai keamanan
+
+# Reusable workflow. Setiap pemindai keluar dengan kode 0 walau ada temuan, lalu jumlah temuan
+# dihitung dari laporannya. Dengan begitu kode selain 0 hanya berarti satu hal: alatnya rusak.
+on:
+  workflow_call:
+    inputs:
+      folder:
+        description: Folder yang dipindai, relatif terhadap akar repo
+        type: string
+        default: .
+      dockerfile:
+        description: Path Dockerfile. Kosongkan untuk melewati pemindaian container
+        type: string
+        default: ''
+      konteks:
+        description: Konteks build image. Kosong berarti sama dengan folder
+        type: string
+        default: ''
+      aturan-semgrep:
+        description: Folder aturan di semgrep/semgrep-rules, dipisah spasi
+        type: string
+        default: python javascript typescript java go php ruby
+      mode:
+        description: gerbang = temuan menggagalkan run, lapor = temuan hanya ditampilkan
+        type: string
+        default: gerbang
+      unggah-laporan:
+        description: Simpan laporan rinci sebagai artifact. Di repo publik, artifact bisa diunduh orang lain
+        type: boolean
+        default: false
+    outputs:
+      sast:
+        description: Jumlah temuan SAST
+        value: ${{ jobs.sast.outputs.temuan }}
+      secret:
+        description: Jumlah secret
+        value: ${{ jobs.secret.outputs.temuan }}
+      dependensi:
+        description: Jumlah CVE dependency
+        value: ${{ jobs.dependensi.outputs.temuan }}
+      dockerfile:
+        description: Jumlah salah konfigurasi Dockerfile
+        value: ${{ jobs.container.outputs.dockerfile }}
+      image:
+        description: Jumlah CVE pada image
+        value: ${{ jobs.container.outputs.image }}
+
+permissions: {}
+
+env:
+  SEMGREP: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+  SEMGREP_RULES_SHA: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+  GITLEAKS: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  TRIVY: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sast:
+    name: SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      temuan: ${{ steps.pindai.outputs.temuan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Aturan diambil saat run dan tidak disalin ke repo ini, karena lisensinya bukan lisensi terbuka.
+      - name: Ambil aturan Semgrep
+        run: |
+          git init -q "$RUNNER_TEMP/aturan"
+          git -C "$RUNNER_TEMP/aturan" fetch -q --depth=1 https://github.com/semgrep/semgrep-rules "$SEMGREP_RULES_SHA"
+          git -C "$RUNNER_TEMP/aturan" checkout -q FETCH_HEAD
+
+      - name: Pindai kode
+        id: pindai
+        env:
+          FOLDER: ${{ inputs.folder }}
+          ATURAN: ${{ inputs.aturan-semgrep }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/laporan"
+          test -d "$FOLDER" || { echo "::error::Folder $FOLDER tidak ada."; exit 1; }
+          config=()
+          read -ra daftar <<< "$ATURAN"
+          for a in "${daftar[@]}"; do config+=(--config "/aturan/$a"); done
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/aturan:/aturan:ro" -v "$RUNNER_TEMP/laporan:/laporan" \
+            -w /src "$SEMGREP" semgrep scan --metrics=off --disable-version-check --quiet \
+            --severity ERROR "${config[@]}" --json-output=/laporan/semgrep.json "./$FOLDER" > /dev/null
+          f="$RUNNER_TEMP/laporan/semgrep.json"
+          berkas=$(jq -e '.paths.scanned | length' "$f") || { echo "::error::Laporan Semgrep tidak terbaca."; exit 1; }
+          if [ "$berkas" -eq 0 ]; then echo "::warning::Semgrep tidak menemukan berkas untuk dipindai di $FOLDER."; fi
+          # Beberapa aturan bisa menandai baris yang sama, jadi dihitung per lokasi.
+          echo "temuan=$(jq '[.results[] | "\(.path):\(.start.line)"] | unique | length' "$f")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### SAST: $berkas berkas dipindai"
+            jq -r '.results | group_by([.path, .start.line])[] | "- `\(.[0].path):\(.[0].start.line)` " + ([.[].check_id | split(".")[-1]] | unique | join(", "))' "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Simpan laporan
+        if: always() && inputs.unggah-laporan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laporan-sast-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/laporan
+          retention-days: 14
+
+  secret:
+    name: Secret
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      temuan: ${{ steps.pindai.outputs.temuan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pindai riwayat git
+        id: pindai
+        env:
+          FOLDER: ${{ inputs.folder }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/laporan"
+          test -d "$FOLDER" || { echo "::error::Folder $FOLDER tidak ada."; exit 1; }
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/laporan:/laporan" -w /src "$GITLEAKS" \
+            git . --log-opts="HEAD -- $FOLDER" --redact --no-banner --no-color --exit-code 0 \
+            --report-format json --report-path /laporan/gitleaks.json 2>&1 | tee "$RUNNER_TEMP/gitleaks.log"
+          # Gitleaks bisa keluar 0 walau git gagal dibaca. Nol commit berarti tidak ada yang dipindai.
+          commit=$(grep -oE '[0-9]+ commits scanned' "$RUNNER_TEMP/gitleaks.log" | grep -oE '^[0-9]+' || echo 0)
+          if [ "$commit" -eq 0 ]; then echo "::error::Gitleaks tidak memindai satu commit pun."; exit 1; fi
+          f="$RUNNER_TEMP/laporan/gitleaks.json"
+          jumlah=$(jq -e 'length' "$f") || { echo "::error::Laporan Gitleaks tidak terbaca."; exit 1; }
+          echo "temuan=$jumlah" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Secret: $commit commit dipindai"
+            jq -r '.[] | "- `\(.File):\(.StartLine)` \(.RuleID), commit \(.Commit[0:7])"' "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Simpan laporan
+        if: always() && inputs.unggah-laporan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laporan-secret-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/laporan
+          retention-days: 14
+
+  dependensi:
+    name: Dependency
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      temuan: ${{ steps.pindai.outputs.temuan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pindai dependency
+        id: pindai
+        env:
+          FOLDER: ${{ inputs.folder }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/laporan" "$RUNNER_TEMP/trivy"
+          abaikan=()
+          if [ -f .trivyignore.yaml ]; then abaikan=(--ignorefile .trivyignore.yaml); fi
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/laporan:/laporan" -v "$RUNNER_TEMP/trivy:/cache" \
+            -w /src "$TRIVY" fs --cache-dir /cache --quiet --skip-version-check --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed "${abaikan[@]}" \
+            --format json --output /laporan/dependensi.json "./$FOLDER"
+          f="$RUNNER_TEMP/laporan/dependensi.json"
+          berkas=$(jq -e '[.Results[]?] | length' "$f") || { echo "::error::Laporan Trivy tidak terbaca."; exit 1; }
+          if [ "$berkas" -eq 0 ]; then echo "::warning::Trivy tidak menemukan daftar dependency di $FOLDER."; fi
+          echo "temuan=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$f")" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Dependency: $berkas daftar dipindai"
+            jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | "- `\($t)` \(.PkgName) \(.InstalledVersion): \(.VulnerabilityID) (\(.Severity)), diperbaiki di \(.FixedVersion)"' "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Simpan laporan
+        if: always() && inputs.unggah-laporan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laporan-dependensi-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/laporan
+          retention-days: 14
+
+  container:
+    name: Container
+    if: inputs.dockerfile != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      dockerfile: ${{ steps.pindai.outputs.dockerfile }}
+      image: ${{ steps.pindai.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Image diserahkan ke Trivy sebagai berkas, supaya Trivy tidak perlu akses ke docker.sock.
+      - name: Bangun image
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          KONTEKS: ${{ inputs.konteks || inputs.folder }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          docker build -f "$DOCKERFILE" -t dipindai:lokal "$KONTEKS"
+          docker save dipindai:lokal -o "$RUNNER_TEMP/image/image.tar"
+
+      - name: Pindai Dockerfile dan image
+        id: pindai
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/laporan" "$RUNNER_TEMP/trivy"
+          abaikan=()
+          if [ -f .trivyignore.yaml ]; then abaikan=(--ignorefile .trivyignore.yaml); fi
+          trivy() {
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$PWD:/src:ro" -v "$RUNNER_TEMP/image:/image:ro" \
+              -v "$RUNNER_TEMP/laporan:/laporan" -v "$RUNNER_TEMP/trivy:/cache" \
+              -w /src "$TRIVY" "$1" --cache-dir /cache --quiet --severity HIGH,CRITICAL \
+              "${abaikan[@]}" --format json "${@:2}"
+          }
+          trivy config --misconfig-scanners dockerfile --output /laporan/dockerfile.json "./$DOCKERFILE"
+          trivy image --skip-version-check --scanners vuln --ignore-unfixed --output /laporan/image.json --input /image/image.tar
+          d="$RUNNER_TEMP/laporan/dockerfile.json"
+          i="$RUNNER_TEMP/laporan/image.json"
+          # Dockerfile yang tidak dikenali menghasilkan laporan kosong, bukan galat.
+          jq -e '[.Results[]?] | length > 0' "$d" > /dev/null || { echo "::error::Trivy tidak mengenali $DOCKERFILE sebagai Dockerfile."; exit 1; }
+          jq -e '.Metadata.OS.Family' "$i" > /dev/null || { echo "::error::Laporan image tidak lengkap."; exit 1; }
+          {
+            echo "dockerfile=$(jq '[.Results[]?.Misconfigurations[]?] | length' "$d")"
+            echo "image=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$i")"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Dockerfile"
+            jq -r '.Results[]?.Misconfigurations[]? | "- \(.ID) (\(.Severity)): \(.Title)"' "$d"
+            echo "### Image: $(jq -r '"\(.Metadata.OS.Family) \(.Metadata.OS.Name)"' "$i")"
+            jq -r '[.Results[]?.Vulnerabilities[]?] | group_by(.PkgName)[] | "- \(.[0].PkgName) \(.[0].InstalledVersion): \(length) CVE"' "$i"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Simpan laporan
+        if: always() && inputs.unggah-laporan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laporan-container-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/laporan
+          retention-days: 14
+
+  gerbang:
+    name: Gerbang
+    needs: [sast, secret, dependensi, container]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Putuskan
+        env:
+          MODE: ${{ inputs.mode }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          H_SAST: ${{ needs.sast.result }}
+          H_SECRET: ${{ needs.secret.result }}
+          H_DEPENDENSI: ${{ needs.dependensi.result }}
+          H_CONTAINER: ${{ needs.container.result }}
+          N_SAST: ${{ needs.sast.outputs.temuan }}
+          N_SECRET: ${{ needs.secret.outputs.temuan }}
+          N_DEPENDENSI: ${{ needs.dependensi.outputs.temuan }}
+          N_DOCKERFILE: ${{ needs.container.outputs.dockerfile }}
+          N_IMAGE: ${{ needs.container.outputs.image }}
+        run: |
+          case "$MODE" in gerbang|lapor) ;; *) echo "::error::mode harus gerbang atau lapor, bukan '$MODE'."; exit 1 ;; esac
+          rusak=0; bercelah=0
+          {
+            echo "## Putusan keamanan (mode $MODE)"
+            echo ""
+            echo "| Tahap | Temuan | Putusan |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          nilai() {
+            local nama="$1" hasil="$2" n="$3" putusan
+            if [ "$hasil" = skipped ] && [ "$4" = boleh-lewat ]; then
+              n="-"; putusan="Dilewati"
+            elif [ "$hasil" != success ] || ! [[ "$n" =~ ^[0-9]+$ ]]; then
+              n="?"; putusan="❌ Pemindaian tidak selesai"; rusak=1
+            elif [ "$n" -gt 0 ]; then
+              bercelah=1
+              if [ "$MODE" = gerbang ]; then putusan="❌ Gagal"; else putusan="⚠️ Ada temuan"; fi
+            else
+              putusan="✅ Lulus"
+            fi
+            echo "| $nama | $n | $putusan |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$nama: $n, $putusan"
+          }
+          # Container hanya boleh terlewat kalau memang tidak diminta.
+          lewat=wajib
+          if [ -z "$DOCKERFILE" ]; then lewat=boleh-lewat; fi
+          nilai "SAST" "$H_SAST" "$N_SAST" wajib
+          nilai "Secret" "$H_SECRET" "$N_SECRET" wajib
+          nilai "Dependency" "$H_DEPENDENSI" "$N_DEPENDENSI" wajib
+          nilai "Dockerfile" "$H_CONTAINER" "$N_DOCKERFILE" "$lewat"
+          nilai "Image" "$H_CONTAINER" "$N_IMAGE" "$lewat"
+          if [ "$rusak" -eq 1 ]; then echo "::error::Ada pemindaian yang tidak selesai, jadi hasilnya tidak bisa dipercaya."; exit 1; fi
+          if [ "$bercelah" -eq 1 ] && [ "$MODE" = gerbang ]; then echo "::error::Ada temuan di atas ambang."; exit 1; fi
