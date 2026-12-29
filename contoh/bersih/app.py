@@ -1,7 +1,6 @@
-"""API contoh, versi bersih: celah di contoh/rentan sudah diperbaiki di sini."""
-import ipaddress
-import socket
+"""SENGAJA RENTAN. Hanya untuk membuktikan pemindai bekerja. Jangan dijalankan di jaringan terbuka."""
 import sqlite3
+import subprocess
 
 from flask import Flask, request
 
@@ -20,26 +19,17 @@ def buka_db():
 def cari():
     nama = request.args.get("nama", "")
     db = buka_db()
-    try:
-        rows = db.execute("SELECT id, nama FROM barang WHERE nama = ?", (nama,)).fetchall()
-    finally:
-        db.close()
+    # CELAH 1: SQL injection (CWE-89)
+    rows = db.execute("SELECT id, nama FROM barang WHERE nama = '" + nama + "'").fetchall()
+    db.close()
     return {"hasil": rows}
 
 
 @app.get("/ping")
 def ping():
-    # Alamat divalidasi dan tidak ada shell. Hanya loopback, supaya tidak menjadi SSRF.
-    try:
-        alamat = ipaddress.ip_address(request.args.get("host", ""))
-    except ValueError:
-        return {"galat": "host harus berupa alamat IP"}, 400
-    if not alamat.is_loopback:
-        return {"galat": "hanya loopback yang diizinkan"}, 400
-    with socket.socket(socket.AF_INET6 if alamat.version == 6 else socket.AF_INET) as s:
-        s.settimeout(1)
-        terbuka = s.connect_ex((str(alamat), 5000)) == 0
-    return {"terbuka": terbuka}
+    host = request.args.get("host", "")
+    # CELAH 2: command injection (CWE-78)
+    return subprocess.check_output("getent hosts " + host, shell=True)
 
 
 @app.get("/sehat")
