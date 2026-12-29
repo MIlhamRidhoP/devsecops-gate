@@ -1,7 +1,26 @@
 # devsecops-gate
 
+[![Uji mandiri](https://github.com/MIlhamRidhoP/devsecops-gate/actions/workflows/uji-mandiri.yml/badge.svg?branch=main)](https://github.com/MIlhamRidhoP/devsecops-gate/actions/workflows/uji-mandiri.yml)
+
 Reusable workflow GitHub Actions yang memindai kode, secret, dependency, dan container, lalu
 menggagalkan pull request yang membawa celah. Tidak perlu secret, akun tambahan, atau server.
+
+## Cara kerja
+
+```mermaid
+flowchart LR
+  PR[Pull request] --> SAST[Kode: Semgrep]
+  PR --> SECRET[Secret: Gitleaks]
+  PR --> DEP[Dependency: Trivy]
+  PR --> IMG[Dockerfile dan image: Trivy]
+  SAST --> G{Gerbang}
+  SECRET --> G
+  DEP --> G
+  IMG --> G
+  G -->|0 temuan di atas ambang| OK[Boleh digabung]
+  G -->|Ada temuan| NO[Tertahan]
+  G -->|Pemindaian tidak selesai| NO
+```
 
 ## Memasang
 
@@ -66,6 +85,18 @@ Pengecualian ikut masuk ke pull request, jadi peninjau perlu memeriksanya sepert
 `contoh/rentan` berisi enam celah yang ditanam, dan `contoh/bersih` adalah aplikasi yang sama setelah
 diperbaiki. Workflow `uji-mandiri.yml` memindai keduanya di setiap pull request dan setiap minggu. Run itu
 gagal bila ada tahap yang tidak menangkap celah di versi rentan, atau menemukan sesuatu di versi bersih.
+
+Hasil [run di `main` pada 29 Desember 2026](https://github.com/MIlhamRidhoP/devsecops-gate/actions/runs/52488985585), selesai dalam 96 detik:
+
+| Tahap | Rentan | Bersih |
+| --- | --- | --- |
+| SAST | 2 | 0 |
+| Secret | 1 | 0 |
+| Dependency | 2 | 0 |
+| Dockerfile | 1 | 0 |
+| Image | 44 | 0 |
+
+[PR 1](https://github.com/MIlhamRidhoP/devsecops-gate/pull/1) sengaja membawa celah dan dibiarkan terbuka: check-nya merah dan GitHub menolak menggabungkannya.
 
 ## Batasan
 
