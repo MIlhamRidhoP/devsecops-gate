@@ -28,7 +28,7 @@ di pengaturan branch. Pada GitHub Free, fitur itu hanya tersedia di repo publik.
 
 | Tahap | Alat | Gagal bila |
 | --- | --- | --- |
-| SAST | Semgrep | Ada temuan tingkat ERROR |
+| SAST | Semgrep | Ada temuan keamanan tingkat ERROR dengan keyakinan MEDIUM atau HIGH |
 | Secret | Gitleaks | Ada satu secret pun di riwayat git |
 | Dependency | Trivy | Ada CVE HIGH atau CRITICAL yang sudah punya perbaikan |
 | Dockerfile | Trivy | Ada salah konfigurasi HIGH atau CRITICAL |
@@ -72,6 +72,9 @@ gagal bila ada tahap yang tidak menangkap celah di versi rentan, atau menemukan 
 - Tidak menguji aplikasi yang sedang berjalan (DAST) dan tidak mencari celah logika bisnis.
 - Pemindaian secret mengikuti riwayat branch yang diuji, bukan semua branch.
 - CVE yang belum punya perbaikan tidak ditampilkan.
+- Dependency hanya diperiksa bila tercatat di berkas yang dikenali Trivy, misalnya `requirements.txt` atau
+  `package-lock.json`. Tanpa berkas itu, ringkasan menulis "Tidak ada daftar dependency", bukan "Lulus".
+- Temuan Semgrep berkeyakinan LOW ditampilkan untuk ditinjau, tetapi tidak memblokir.
 - Temuan image bisa muncul tanpa perubahan kode, karena basis data CVE diperbarui setiap hari.
 
 ## Keamanan pipeline ini sendiri
